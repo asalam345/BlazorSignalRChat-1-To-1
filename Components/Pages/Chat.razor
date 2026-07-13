@@ -1,0 +1,313 @@
+@page "/"
+@rendermode InteractiveServer
+@using Microsoft.AspNetCore.SignalR.Client
+@inject NavigationManager Navigation
+@inject IJSRuntime JS
+@implements IAsyncDisposable
+
+<PageTitle>GlideGo Chat</PageTitle>
+
+<div class="chat-page">
+
+    @if (!hasJoined)
+    {
+        <div class="auth-card">
+            <div class="accent-bar"></div>
+            <div class="auth-body">
+                <span class="eyebrow">Team Chat</span>
+                <h1>Join the conversation</h1>
+                <p class="subtitle">Pick a display name to see who's online and start a private chat.</p>
+
+                <div class="join-form">
+                    <input class="name-input" @bind="displayName" @bind:event="oninput"
+                           placeholder="e.g. Farhan Ahmed" maxlength="24"
+                           @onkeyup="HandleJoinKeyUp" />
+                    @if (joinError is not null)
+                    {
+                        <span class="field-error">@joinError</span>
+                    }
+                    <button class="btn-primary" @onclick="Join" disabled="@(string.IsNullOrWhiteSpace(displayName) || !IsConnected)">
+                        @(IsConnected ? "Join chat" : "Connecting…")
+                    </button>
+                </div>
+            </div>
+        </div>
+    }
+    else
+    {
+        <div class="chat-card">
+            <div class="accent-bar"></div>
+
+            <div class="pane-row @(activeContact is not null ? "contact-selected" : "")">
+
+                <aside class="chat-sidebar">
+                    <div class="sidebar-header">
+                        <div class="avatar" style="background:@AvatarColor(displayName)">@Initials(displayName)</div>
+                        <div class="sidebar-identity">
+                            <strong>@displayName</strong>
+                            <span class="connection @(IsConnected ? "is-online" : "is-offline")">
+                                <span class="dot"></span>
+                                @(IsConnected ? "You're online" : "Reconnecting…")
+                            </span>
+                        </div>
+                    </div>
+
+                    <div class="sidebar-list">
+                        <span class="sidebar-label">People (@onlineUsers.Count)</span>
+
+                        @if (onlineUsers.Count == 0)
+                        {
+                            <div class="sidebar-empty">No one else is online yet.</div>
+                        }
+                        else
+                        {
+                            @foreach (var user in onlineUsers)
+                            {
+                                <button class="contact-row @(user == activeContact ? "active" : "")" @onclick="() => SelectContact(user)">
+                                    <div class="avatar small" style="background:@AvatarColor(user)">@Initials(user)</div>
+                                    <span class="contact-name">@user</span>
+                                    @if (unread.GetValueOrDefault(user) > 0)
+                                    {
+                                        <span class="unread-badge">@unread[user]</span>
+                                    }
+                                </button>
+                            }
+                        }
+                    </div>
+                </aside>
+
+                <section class="chat-main">
+                    @if (activeContact is null)
+                    {
+                        <div class="no-conversation">
+                            <p>Select someone from the left</p>
+                            <span>Pick a person to start a private conversation.</span>
+                        </div>
+                    }
+                    else
+                    {
+                        <header class="chat-header">
+                            <button class="back-btn" @onclick="() => activeContact = null" aria-label="Back to contacts">‹</button>
+                            <div class="header-identity">
+                                <div class="avatar" style="background:@AvatarColor(activeContact)">@Initials(activeContact)</div>
+                                <div class="header-text">
+                                    <h1>@activeContact</h1>
+                                    <span class="connection @(onlineUsers.Contains(activeContact) ? "is-online" : "is-offline")">
+                                        <span class="dot"></span>
+                                        @(onlineUsers.Contains(activeContact) ? "Online" : "Offline")
+                                    </span>
+                                </div>
+                            </div>
+                        </header>
+
+                        <div class="chat-messages" id="messages-panel">
+                            @{
+                                var thread = conversations.GetValueOrDefault(activeContact) ?? new List<ChatMessage>();
+                            }
+                            @if (thread.Count == 0)
+                            {
+                                <div class="empty-state">
+                                    <p>No messages yet.</p>
+                                    <span>Say hello to @activeContact.</span>
+                                </div>
+                            }
+                            else
+                            {
+                                @foreach (var msg in thread)
+                                {
+                                    <div class="message-row @(msg.User == displayName ? "mine" : "theirs")">
+                                        <div class="bubble @(msg.User == displayName ? "bubble-mine" : "bubble-theirs")">
+                                            <p>@msg.Text</p>
+                                            <span class="bubble-time">@msg.Time</span>
+                                        </div>
+                                    </div>
+                                }
+                            }
+                        </div>
+
+                        <footer class="chat-input">
+                            <input @bind="messageInput" @bind:event="oninput" @onkeyup="HandleSendKeyUp"
+                                   placeholder="Message @activeContact…" disabled="@(!IsConnected)" />
+                            <button class="btn-send" @onclick="Send" disabled="@(!IsConnected || string.IsNullOrWhiteSpace(messageInput))">
+                                Send
+                            </button>
+                        </footer>
+                    }
+                </section>
+            </div>
+        </div>
+    }
+</div>
+
+@code {
+    private HubConnection? hubConnection;
+    private readonly Dictionary<string, List<ChatMessage>> conversations = new();
+    private readonly Dictionary<string, int> unread = new();
+    private List<string> onlineUsers = new();
+    private string messageInput = "";
+    private string displayName = "";
+    private string? activeContact;
+    private string? joinError;
+    private bool hasJoined = false;
+
+    private bool IsConnected => hubConnection?.State == HubConnectionState.Connected;
+
+    protected override async Task OnInitializedAsync()
+    {
+        hubConnection = new HubConnectionBuilder()
+            .WithUrl(Navigation.ToAbsoluteUri("/chathub"))
+            .WithAutomaticReconnect()
+            .Build();
+
+        hubConnection.On<string[]>("UserListUpdated", async users =>
+        {
+            onlineUsers = users.Where(u => u != displayName).OrderBy(u => u).ToList();
+            await InvokeAsync(StateHasChanged);
+        });
+
+        hubConnection.On<string, string, string, string>("ReceivePrivateMessage", async (fromUser, toUser, text, time) =>
+        {
+            var otherParty = fromUser == displayName ? toUser : fromUser;
+
+            if (!conversations.TryGetValue(otherParty, out var thread))
+            {
+                thread = new List<ChatMessage>();
+                conversations[otherParty] = thread;
+            }
+
+            thread.Add(new ChatMessage { User = fromUser, Text = text, Time = time });
+
+            if (activeContact != otherParty)
+            {
+                unread[otherParty] = unread.GetValueOrDefault(otherParty) + 1;
+            }
+
+            await InvokeAsync(StateHasChanged);
+            await ScrollToBottom();
+        });
+
+        hubConnection.Reconnecting += _ => InvokeAsync(StateHasChanged);
+
+        hubConnection.Reconnected += async _ =>
+        {
+            if (hasJoined && hubConnection is not null)
+            {
+                await hubConnection.SendAsync("Announce", displayName);
+            }
+
+            await InvokeAsync(StateHasChanged);
+        };
+
+        await hubConnection.StartAsync();
+    }
+
+    private async Task Join()
+    {
+        if (hubConnection is null)
+        {
+            return;
+        }
+
+        var name = displayName.Trim();
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return;
+        }
+
+        if (onlineUsers.Contains(name, StringComparer.OrdinalIgnoreCase))
+        {
+            joinError = "That name is already taken — try another.";
+            return;
+        }
+
+        joinError = null;
+        displayName = name;
+        hasJoined = true;
+        await hubConnection.SendAsync("Announce", displayName);
+    }
+
+    private async Task HandleJoinKeyUp(KeyboardEventArgs e)
+    {
+        if (e.Key == "Enter")
+        {
+            await Join();
+        }
+    }
+
+    private async Task SelectContact(string user)
+    {
+        activeContact = user;
+        unread.Remove(user);
+        await ScrollToBottom();
+    }
+
+    private async Task Send()
+    {
+        if (hubConnection is not null && IsConnected && activeContact is not null && !string.IsNullOrWhiteSpace(messageInput))
+        {
+            var textToSend = messageInput.Trim();
+            messageInput = "";
+            await hubConnection.SendAsync("SendPrivateMessage", activeContact, textToSend);
+        }
+    }
+
+    private async Task HandleSendKeyUp(KeyboardEventArgs e)
+    {
+        if (e.Key == "Enter")
+        {
+            await Send();
+        }
+    }
+
+    private async Task ScrollToBottom()
+    {
+        try
+        {
+            await JS.InvokeVoidAsync("chatInterop.scrollToBottom", "messages-panel");
+        }
+        catch
+        {
+            // Ignore during prerender / before the JS module is ready.
+        }
+    }
+
+    private static string Initials(string name)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return "?";
+        }
+
+        var parts = name.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        return parts.Length >= 2
+            ? $"{parts[0][0]}{parts[1][0]}".ToUpperInvariant()
+            : name.Trim()[..Math.Min(2, name.Trim().Length)].ToUpperInvariant();
+    }
+
+    private static string AvatarColor(string name)
+    {
+        string[] palette = { "#106A66", "#C89B3C", "#3D6EA5", "#7A5AA3", "#B0563F", "#4A8B6F" };
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return palette[0];
+        }
+
+        var hash = Math.Abs(name.GetHashCode());
+        return palette[hash % palette.Length];
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (hubConnection is not null)
+        {
+            await hubConnection.DisposeAsync();
+        }
+    }
+
+    private class ChatMessage
+    {
+        public string User { get; set; } = "";
+        public string Text { get; set; } = "";
+        public string Time { get; set; } = "";
+    }
+}
